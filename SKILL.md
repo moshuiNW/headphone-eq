@@ -24,9 +24,9 @@ this skill, not preferences to negotiate per headphone:
 | RMS, 20 Hz-5 kHz | **<= 0.8 dB** | below 5 kHz the measurement is trustworthy, so this band must be right |
 | worst point, 20 Hz-5 kHz | **<= 2.5 dB** | one such error over a wide span is a colouration; several in a row would be a tuning choice |
 | worst point, 5-10 kHz | **<= 5.0 dB** | the data cannot support better; claiming it would be false precision |
-| any single boost | **<= +6 dB**, and **<= +3 dB above 5 kHz** | a large narrow boost drives a driver where it is least linear, and above 5 kHz it usually fits a fixture artefact |
+| any single boost | **<= +6 dB**, **<= +4.5 dB below 35 Hz**, and **<= +3 dB above 5 kHz or any high-shelf** | avoids sub-bass driver distortion, fixture artefacts above 5 kHz, and high-shelf boundary gaming at 4999 Hz |
 | any single cut | **<= -20 dB** | deeper than this means the model is modelling the measurement, not the headphone |
-| Q, below / above 5 kHz | **<= 4.5 / <= 3.0** | high-Q shapes create local holes no measurement confirms |
+| Q, below / above 5 kHz / shelves | **<= 4.5 / <= 3.0 / 0.6–1.0** | high-Q peaks create local holes; shelf Q > 1.0 causes resonant overshoot |
 | filters above 5 kHz | **<= 3** | one shelf plus two broad shapes is the most the data can justify |
 | chain peak + preamp | **<= -0.5 dBFS** | inter-sample peaks on real masters |
 

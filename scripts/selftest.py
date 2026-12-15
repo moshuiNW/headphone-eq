@@ -196,8 +196,10 @@ def test_batched_jacobian_is_the_same_maths():
         plus[0, col] += h
         plus = fit.clamp_params(plus)[0]
         def resp(r):
-            return apo.responses_db([fit.KINDS[int(round(r[0]))]], [10.0 ** r[1]],
-                                    [r[2]], [10.0 ** r[3]], GRID)[0]
+            return apo.responses_db([fit.KINDS[int(round(r[0]))]],
+                                    10.0 ** np.array([r[1]]),
+                                    np.array([r[2]]),
+                                    10.0 ** np.array([r[3]]), GRID)[0]
         slow[:, j] = (resp(plus) - resp(row)) / h
     check("batched Jacobian matches the per-filter one",
           float(np.max(np.abs(fast - slow))) < 1e-12,
@@ -313,6 +315,88 @@ def test_auto_jobs_actually_parallelises():
     check("the count is capped by the work", fit._job_count(99, 3) == 3)
 
 
+
+
+def test_apo_emits_center_freq_shelves_and_hpq():
+    """Exported shelves must use LSC/HSC (center-frequency Q) and HPQ for highpass."""
+    import tempfile
+    ls = apo.format_filter({"kind": "lowshelf", "f": 105.0, "gain": 3.5, "q": 0.71})
+    hs = apo.format_filter({"kind": "highshelf", "f": 6000.0, "gain": -2.0, "q": 0.71})
+    hp = apo.format_filter({"kind": "highpass", "f": 12.0, "gain": 0.0, "q": 0.71})
+    check("lowshelf emits LSC", " ON LSC " in ls, ls)
+    check("highshelf emits HSC", " ON HSC " in hs, hs)
+    check("highpass emits HPQ", " ON HPQ " in hp, hp)
+    with tempfile.NamedTemporaryFile("w", suffix=".txt", delete=False, encoding="utf-8") as fh:
+        fh.write(ls + "\n" + hs + "\n" + hp + "\n")
+        good_path = fh.name
+    with tempfile.NamedTemporaryFile("w", suffix=".txt", delete=False, encoding="utf-8") as fh:
+        fh.write("Filter: ON LS Fc 105 Hz Gain +3.5 dB Q 0.71\n")
+        bad_path = fh.name
+    try:
+        good = apo.parse_config(good_path)
+        bad = apo.parse_config(bad_path)
+        check("LSC/HSC/HPQ parses with zero warnings", len(good["filters"]) == 3 and not good["warnings"], str(good))
+        check("bare LS with Q triggers parser warning", len(bad["warnings"]) == 1, str(bad))
+    finally:
+        os.unlink(good_path)
+        os.unlink(bad_path)
+
+
+def test_harman_in_ear_target_and_fetch_imports():
+    """Bundled Harman in-ear 2019 target is valid and fetch has urllib.parse."""
+    from eqkit import fetch
+    freq, level = curves.read_csv(os.path.join(repo.DATA, "harman_in_ear_2019.csv"))
+    check("harman in-ear target covers audible band",
+          freq.min() <= 25.0 and freq.max() >= 19000.0,
+          "%.0f-%.0f Hz" % (freq.min(), freq.max()))
+    check("fetch imports urllib.parse", hasattr(fetch.urllib, "parse"))
+
+
+
+
+def test_shelf_q_and_boundary_caps():
+    """Shelf Q <= 1.0, highshelf boost <= +3 dB even below 5 kHz, sub-bass boost <= +4.5 dB."""
+    bad_hs_boundary = [{"kind": "highshelf", "f": 4999.0, "gain": 6.0, "q": 1.47}]
+    bad_hs_q = [{"kind": "highshelf", "f": 13568.0, "gain": 3.0, "q": 2.74}]
+    bad_sub = [{"kind": "peak", "f": 22.0, "gain": 6.0, "q": 0.65}]
+    check("HSC at 4999 Hz +6 dB Q 1.47 flagged by gate",
+          len(metrics.filter_violations(bad_hs_boundary)) >= 2,
+          str(metrics.filter_violations(bad_hs_boundary)))
+    check("HSC Q 2.74 flagged by gate",
+          len(metrics.filter_violations(bad_hs_q)) == 1,
+          str(metrics.filter_violations(bad_hs_q)))
+    check("sub-bass +6 dB at 22 Hz flagged by gate",
+          len(metrics.filter_violations(bad_sub)) == 1,
+          str(metrics.filter_violations(bad_sub)))
+    q_fixed = fit.quantise(bad_hs_boundary + bad_hs_q + bad_sub)
+    check("quantise clamps all three violators to legal shapes",
+          not metrics.filter_violations(q_fixed),
+          str(metrics.filter_violations(q_fixed)))
+
+
+
+
+def test_treble_cumulative_boost_cap():
+    """Two +3 dB filters stacked at the same frequency above 5 kHz must be flagged and pruned."""
+    from eqkit.grid import GRID as G
+    stacked = [
+        {"kind": "peak", "f": 7016.0, "gain": 3.0, "q": 3.0},
+        {"kind": "peak", "f": 7016.0, "gain": 3.0, "q": 3.0},
+        {"kind": "peak", "f": 500.0, "gain": -2.0, "q": 1.0},
+        {"kind": "peak", "f": 1200.0, "gain": 2.0, "q": 1.0},
+    ]
+    viol = metrics.filter_violations(stacked)
+    check("stacked +3 dB @ 7016 Hz flagged by gate",
+          any("cumulative positive treble boost" in v for v in viol),
+          str(viol))
+    target = -5.0 * np.exp(-0.5 * (np.log10(G / 7000.0) / 0.08) ** 2)
+    w = metrics.band_weights(G)
+    pruned = fit.prune(stacked, target, w, G)
+    check("prune removes stacked treble boost",
+          not any("cumulative positive treble boost" in v for v in metrics.filter_violations(pruned)),
+          str(pruned))
+
+
 def main():
     for fn in (test_biquad_model, test_useless_filters_removed, test_limits_match_gates,
                test_gate_split, test_preamp_protects_headroom, test_peak_location_is_audible,
@@ -322,7 +406,11 @@ def main():
                test_batched_jacobian_is_the_same_maths, test_prune_keeps_load_bearing_filters,
                test_candidate_results_keep_their_order, test_no_nested_pool,
                test_auto_jobs_actually_parallelises, test_speed_contract,
-               test_game_target_can_hold_its_spikes):
+               test_game_target_can_hold_its_spikes,
+               test_apo_emits_center_freq_shelves_and_hpq,
+               test_harman_in_ear_target_and_fetch_imports,
+               test_shelf_q_and_boundary_caps,
+               test_treble_cumulative_boost_cap):
         print(fn.__name__.replace("test_", "").replace("_", " "))
         fn()
     print("")

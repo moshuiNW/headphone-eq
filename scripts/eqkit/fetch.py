@@ -24,6 +24,7 @@ import os
 import re
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 
 from . import curves
@@ -264,6 +265,41 @@ def autoeq_target(name, proxy=None):
         except ValueError:
             continue
     return curves.from_xy(list(zip(freq, level)))
+
+
+def autoeq_record(model, measurement="oratory1990", group=None, proxy=None):
+    """Fetch a headphone measurement from jaakkopasanen/AutoEq (GRAS-aligned rigs)."""
+    hits, _ = autoeq_find(model, proxy=proxy, measurement=measurement)
+    if group:
+        hits = [h for h in hits if h["group"] == group]
+    if not hits:
+        return None, []
+    # Prefer exact case-insensitive name match, then shortest title
+    m_low = model.strip().lower()
+    hits.sort(key=lambda h: (0 if h["name"].lower() == m_low else 1, len(h["name"])))
+    chosen = hits[0]
+    freq, level = autoeq_curve(chosen["path"], proxy=proxy)
+    url = "https://github.com/jaakkopasanen/AutoEq/tree/master/%s" % urllib.parse.quote(chosen["path"])
+    rec = {
+        "title": chosen["name"],
+        "brand": "",
+        "source": "autoeq/%s" % measurement,
+        "url": url,
+        "uuid": None,
+        "modes": [],
+        "specifications": [],
+        "fetched_at": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
+        "variants": [{
+            "name": "%s (%s)" % (measurement, chosen["group"]),
+            "label": "%s:%s" % (measurement, chosen["group"]),
+            "freq": freq,
+            "level": level,
+            "note": "AutoEq %s %s (%d points, %.0f-%.0f Hz)"
+                    % (measurement, chosen["group"], len(freq), float(min(freq)), float(max(freq))),
+        }],
+        "meta": {"group": chosen["group"], "measurement": measurement},
+    }
+    return rec, hits
 
 
 # ----------------------------------------------------------------------- file

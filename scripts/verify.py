@@ -22,7 +22,7 @@ sys.path.insert(0, HERE)
 from eqkit import analyse, apo, curves, fetch, metrics, repo  # noqa: E402
 from eqkit.grid import GRID  # noqa: E402
 
-TARGETS = {"harman": "harman_over_ear_2018.csv", "game": "blue-dashed.csv"}
+TARGETS = {"harman": "harman_over_ear_2018.csv", "harman-ie": "harman_in_ear_2019.csv", "game": "blue-dashed.csv"}
 
 
 def main(argv=None):
@@ -42,6 +42,8 @@ def main(argv=None):
     print("includes   : %s" % (", ".join(parsed["includes"]) or "-"))
     print("filters    : %d" % len(filters))
     print("preamp     : %+.1f dB" % preamp)
+    for w in parsed.get("warnings") or []:
+        print("  WARNING: %s" % w)
 
     peak, at = metrics.chain_peak(filters)
     print("chain peak : %+.2f dB at %.0f Hz" % (peak, at))

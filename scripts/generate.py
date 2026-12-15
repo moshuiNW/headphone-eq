@@ -31,6 +31,7 @@ from eqkit.grid import GRID  # noqa: E402
 # user's second config has to follow.
 TARGET_FILES = {
     "harman": "harman_over_ear_2018.csv",
+    "harman_in_ear": "harman_in_ear_2019.csv",
     "game": "blue-dashed.csv",
 }
 
@@ -40,6 +41,7 @@ TARGET_FILES = {
 # the 1-4 kHz band where positional cues live.
 TARGET_LABELS = {
     "harman": "Harman over-ear 2018",
+    "harman_in_ear": "Harman in-ear 2019",
     "game": "game reference curve (blue dashed)",
 }
 
@@ -81,6 +83,21 @@ def resolve_source(args):
         return fetch.huihifi_record(args.uuid, proxy=args.proxy), None
     if not args.headphone:
         raise SystemExit("give --headphone, --uuid or --curve")
+    if getattr(args, "source", "huihifi") == "autoeq":
+        group = getattr(args, "type", None)
+        rec, hits = fetch.autoeq_record(args.headphone, measurement=args.measurement,
+                                        group=group, proxy=args.proxy)
+        if rec is None and group:
+            # Fallback to searching all groups if group filter missed
+            rec, hits = fetch.autoeq_record(args.headphone, measurement=args.measurement,
+                                            group=None, proxy=args.proxy)
+        if rec is None:
+            raise SystemExit(
+                "no measurement found for %r in AutoEq/%s.\n"
+                "Try another --measurement (e.g. oratory1990, crinacle, rtings) or pass --curve."
+                % (args.headphone, args.measurement)
+            )
+        return rec, {"record": rec, "hits": hits}
     hits = fetch.huihifi_search(args.headphone, proxy=args.proxy)
     if not hits:
         raise SystemExit(
@@ -112,7 +129,7 @@ def resolve_source(args):
     return rec, chosen
 
 
-def build_role(role, rec, variant, target_name, target_curve, out_dir, args):
+def build_role(role, rec, variant, target_name, target_curve, out_dir, args, target_label=None):
     """Everything a role needs *before* the fit: curves, weights, the shaped target.
 
     Split from `finish_role` so both roles can hand their (target, weights) to one
@@ -130,12 +147,20 @@ def build_role(role, rec, variant, target_name, target_curve, out_dir, args):
     # region no measurement supports.
     target_eff = analyse.band_edge_fade(target - stable, GRID) + stable
     mask = metrics.score_band()
-    # The chain should only ever attenuate: slide the correction down so its
-    # peak sits at 0 dB.  This is why most configs need no preamp at all.
-    offset = float(np.max(correction[mask]))
+    offset_mode = getattr(args, "offset_mode", "center")
+    if offset_mode == "attenuate":
+        # Legacy mode: slide the correction down so its peak sits at 0 dB.
+        offset = float(np.max(correction[mask]))
+    else:
+        # Center around the core-band (20 Hz-5 kHz) mean so a single narrow
+        # high-frequency dip does not force heavy attenuation everywhere;
+        # required_preamp() enforces the -0.5 dBFS headroom limit cleanly.
+        offset = float(np.mean(correction[metrics.core_band()]))
+    label = target_label or TARGET_LABELS[role]
     return {
         "role": role,
-        "target_name": "%s [%s]" % (TARGET_LABELS[role], target_name),
+        "target_label": label,
+        "target_name": "%s [%s]" % (label, target_name),
         "target": target_eff,
         "measured": stable,
         "correction": correction,
@@ -221,6 +246,15 @@ def main(argv=None):
     ap.add_argument("--out", help="output directory (default out/<slug>)")
     ap.add_argument("--jobs", type=int, default=0,
                     help="worker processes per fit (default: cores, capped to the work); 1 = serial")
+    ap.add_argument("--source", choices=("huihifi", "autoeq"), default="huihifi",
+                    help="measurement source when using --headphone (use autoeq for GRAS-aligned Harman fits)")
+    ap.add_argument("--measurement", default="oratory1990",
+                    help="AutoEq measurement database when --source autoeq (default: oratory1990)")
+    ap.add_argument("--type", choices=("over-ear", "in-ear"), default="over-ear",
+                    help="headphone form factor: selects Harman over-ear 2018 vs Harman in-ear 2019")
+    ap.add_argument("--site-target", help="optional huihifi site target name to replace bundled Harman target")
+    ap.add_argument("--offset-mode", choices=("center", "attenuate"), default="center",
+                    help="correction centering strategy: center (default, uses Preamp) or attenuate (legacy)")
     ap.add_argument("--list-curves", action="store_true",
                     help="list the response curves of the selected evaluation and stop")
     args = ap.parse_args(argv)
@@ -256,8 +290,28 @@ def main(argv=None):
         raise SystemExit("\n".join(lines))
     print("measurement: %s (%s)" % (rec.get("title"), why))
 
-    harman_name, harman_freq, harman_level = load_target("harman")
+    if args.site_target:
+        site_targets = fetch.huihifi_site_targets(proxy=args.proxy)
+        if args.site_target not in site_targets:
+            raise SystemExit("site target %r not found; available: %s"
+                             % (args.site_target, ", ".join(sorted(site_targets))))
+        harman_name = "huihifi:%s" % args.site_target
+        harman_freq, harman_level = site_targets[args.site_target]
+        harman_label = "huihifi target (%s)" % args.site_target
+    else:
+        harman_key = "harman_in_ear" if args.type == "in-ear" else "harman"
+        harman_name, harman_freq, harman_level = load_target(harman_key)
+        harman_label = TARGET_LABELS[harman_key]
     game_name, game_freq, game_level = load_target("game")
+
+    rig_warning = None
+    if rec.get("source") == "huihifi" and not args.site_target:
+        rig_warning = (
+            "huihifi measurements may come from B&K 4128 while %s is GRAS 45CA/IEC-711 referenced; "
+            "for strict rig-matched Harman EQ, prefer --source autoeq --measurement oratory1990 or --site-target"
+            % harman_label
+        )
+        print("  note: %s" % rig_warning)
 
     meas = curves.normalise(curves.resample(variant["freq"], variant["level"]))
     ok, reasons, gap = judge.eligibility(meas, curves.normalise(curves.resample(harman_freq, harman_level)),
@@ -277,12 +331,12 @@ def main(argv=None):
     # (role, count) into one queue keeps every core busy from the first second to the
     # last.  Running the roles one after the other instead leaves the machine half
     # idle for the second half of the wall clock.
-    jobs = [("harman", harman_name, harman_freq, harman_level),
-            ("game", game_name, game_freq, game_level)]
+    jobs = [("harman", harman_name, harman_freq, harman_level, harman_label),
+            ("game", game_name, game_freq, game_level, TARGET_LABELS["game"])]
     args.jobs = getattr(args, "jobs", 0) or 0
     prep = {}
-    for role, name, tf, tl in jobs:
-        prep[role] = build_role(role, rec, variant, name, (tf, tl), out_dir, args)
+    for role, name, tf, tl, label in jobs:
+        prep[role] = build_role(role, rec, variant, name, (tf, tl), out_dir, args, target_label=label)
     results = fit_finish(prep, args)
     for role, r in results.items():
         print("  %-6s %2d filters  RMS %.2f dB  worst-core %+.2f dB  peak %+.2f dB  preamp %+.1f dB  %s"
@@ -327,7 +381,7 @@ def emit_all(slug, out_dir, rec, variant, results, args):
         tag = "HARMAN" if role == "harman" else "GAME"
         cfg_path = os.path.join(out_dir, "%s-%s.txt" % (base, tag))
         header = [
-            "%s -> %s" % (rec.get("title") or base, TARGET_LABELS[role]),
+            "%s -> %s" % (rec.get("title") or base, r.get("target_label", TARGET_LABELS[role])),
             "measurement : %s %s" % (rec.get("source"), rec.get("url") or ""),
             "variant    : %s" % variant["name"],
             "fetched    : %s" % rec.get("fetched_at", "unknown"),
@@ -347,19 +401,22 @@ def emit_all(slug, out_dir, rec, variant, results, args):
 
         png = os.path.join(out_dir, "%s-%s.png" % (base, tag))
         emit.plot(png, r["measured"], r["target"], r["predicted"], r["stats"],
-                  "%s -> %s" % (rec.get("title") or base, TARGET_LABELS[role]))
+                  "%s -> %s" % (rec.get("title") or base, r.get("target_label", TARGET_LABELS[role])))
         written.append(png)
 
         md = os.path.join(out_dir, "%s-%s.md" % (base, tag))
         emit.report_markdown(md, {
-            "title": "%s -> %s" % (rec.get("title") or base, TARGET_LABELS[role]),
+            "title": "%s -> %s" % (rec.get("title") or base, r.get("target_label", TARGET_LABELS[role])),
             "target_name": r["target_name"],
             "measurement_note": "%s, variant %r" % (rec.get("url") or rec.get("source"), variant["name"]),
             "filters": r["filters"],
             "stats": r["stats"],
             "peak": r["peak"],
             "preamp": r["preamp"],
-            "caveats": judge.caveats(rec, variant, variant["freq"], r["stats"]) + r["unreachable"],
+            "caveats": judge.caveats(rec, variant, variant["freq"], r["stats"]) + r["unreachable"] + (
+                ["Rig note: bundled Harman targets are GRAS 45CA/IEC-711 referenced; if this measurement came from another rig (e.g. huihifi B&K 4128), treat 5-10 kHz as an approximate guide and fine-tune by ear."]
+                if rec.get("source") in ("huihifi", "file") and not getattr(args, "site_target", None) and role == "harman" else []
+            ),
         })
         written.append(md)
 

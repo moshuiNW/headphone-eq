@@ -37,10 +37,13 @@ GATES = {
     "worst_core": 2.5,         # dB, absolute, 20 Hz - 5 kHz
     "worst_treble": 5.0,       # dB, absolute, 5 - 10 kHz
     "max_boost": 6.0,          # dB, any single filter's positive gain
-    "max_boost_treble": 3.0,   # dB, positive gain above 5 kHz
+    "max_boost_sub": 4.5,      # dB, positive gain below 35 Hz (limits driver excursion distortion)
+    "max_boost_treble": 3.0,   # dB, positive gain above 5 kHz (and any highshelf)
+    "max_boost_treble_sum": 3.5,  # dB, cumulative positive treble cascade peak (prevents stacking)
     "max_cut": 20.0,           # dB, any single filter's negative gain
     "max_q_below_5k": 4.5,     # no needle shapes where the data is good
     "max_q_above_5k": 3.0,
+    "max_shelf_q": 1.0,        # Q > 1.0 on Q-form shelves causes resonant overshoot
     "min_preamp_headroom": 0.5,  # dB kept below 0 dBFS for inter-sample peaks
 }
 
@@ -193,19 +196,38 @@ def filter_violations(filters):
         if f["kind"] == "highpass":
             continue
         above5k = f["f"] > 5000.0
-        if f["gain"] > (GATES["max_boost_treble"] if above5k else GATES["max_boost"]) + 1e-9:
+        is_hs = f["kind"] == "highshelf"
+        is_sub = f["f"] < 35.0
+        if above5k or is_hs:
+            bcap, bwhy = GATES["max_boost_treble"], " for treble/high-shelf"
+        elif is_sub:
+            bcap, bwhy = GATES["max_boost_sub"], " below 35 Hz"
+        else:
+            bcap, bwhy = GATES["max_boost"], ""
+        if f["gain"] > bcap + 1e-9:
             out.append("%.0f Hz boost %+.1f dB exceeds the %.1f dB cap%s"
-                       % (f["f"], f["gain"], GATES["max_boost_treble"] if above5k else GATES["max_boost"],
-                          " above 5 kHz" if above5k else ""))
+                       % (f["f"], f["gain"], bcap, bwhy))
         if -f["gain"] > GATES["max_cut"]:
             out.append("%.0f Hz cut %+.1f dB exceeds the %.1f dB cap" % (f["f"], f["gain"], GATES["max_cut"]))
-        if f["kind"] in ("lowshelf", "highshelf") and f["q"] < 0.6 - 1e-9:
-            out.append("%.0f Hz shelf Q %.2f is below the 0.6 floor: the shape is not the shelf it claims to be"
-                       % (f["f"], f["q"]))
+        if f["kind"] in ("lowshelf", "highshelf"):
+            if f["q"] < 0.6 - 1e-9:
+                out.append("%.0f Hz shelf Q %.2f is below the 0.6 floor: the shape is not the shelf it claims to be"
+                           % (f["f"], f["q"]))
+            if f["q"] > GATES["max_shelf_q"] + 1e-9:
+                out.append("%.0f Hz shelf Q %.2f exceeds the %.1f cap (causes resonant overshoot)"
+                           % (f["f"], f["q"], GATES["max_shelf_q"]))
         qcap = GATES["max_q_above_5k"] if above5k else GATES["max_q_below_5k"]
         if f["q"] > qcap + 1e-9:
             out.append("%.0f Hz Q %.2f exceeds the %.1f cap%s"
                        % (f["f"], f["q"], qcap, " above 5 kHz" if above5k else ""))
+    treble_pos = [f for f in filters if f["kind"] != "highpass" and f["gain"] > 0 and (f["f"] > 5000.0 or f["kind"] == "highshelf")]
+    if len(treble_pos) > 1:
+        from .apo import chain_db
+        tg = GRID[(GRID >= 5000.0) & (GRID <= 16000.0)]
+        t_peak = float(np.max(chain_db(treble_pos, tg)))
+        if t_peak > GATES["max_boost_treble_sum"] + 1e-9:
+            out.append("cumulative positive treble boost %+.1f dB exceeds %.1f dB cap (stacked filters above 5 kHz)"
+                       % (t_peak, GATES["max_boost_treble_sum"]))
     return out
 
 

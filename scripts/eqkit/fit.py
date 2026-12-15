@@ -37,7 +37,7 @@ KINDS = ("peak", "lowshelf", "highshelf")
 # optimiser happily produces a Q 5.8 filter that the acceptance check then rejects,
 # so every config needs a human to reconcile two tables that should have agreed.
 LIMITS = {
-    "f_min": 18.0,
+    "f_min": 20.0,
     "f_max": 19000.0,
     "q_min": 0.30,
     "q_max": max(GATES["max_q_below_5k"], GATES["max_q_above_5k"]),
@@ -45,6 +45,7 @@ LIMITS = {
     "q_max_above_5k": GATES["max_q_above_5k"],
     "gain_min": -GATES["max_cut"],
     "gain_max": GATES["max_boost"],
+    "gain_max_sub": GATES["max_boost_sub"],
     "gain_max_above_5k": GATES["max_boost_treble"],
     "min_effect": 0.6,
     # Above 5 kHz the measurement cannot justify a dense correction.  Three
@@ -70,6 +71,7 @@ LIMITS = {
     # is within 0.01 dB of a constant offset across the whole band, which costs
     # preamp and does nothing.  Require a shelf narrow enough to be a shelf.
     "shelf_q_min": 0.6,
+    "shelf_q_max": GATES["max_shelf_q"],
     # A filter whose total swing over 20 Hz-16 kHz is smaller than this is a level
     # shift in disguise, and the offset already covers level.
     "min_band_effect": 1.0,
@@ -95,27 +97,59 @@ PRUNE_TOL = 0.02
 STALL_STEPS = 18
 
 
+_LOG_F_MIN = float(np.log10(LIMITS["f_min"]))
+_LOG_F_MAX = float(np.log10(min(LIMITS["f_max"], LIMITS["f_fit_max"])))
+_LOG_Q_MIN = float(np.log10(LIMITS["q_min"]))
+_LOG_Q_MAX = float(np.log10(LIMITS["q_max"]))
+_LOG_4000 = float(np.log10(4000.0))
+_LOG_5000 = float(np.log10(5000.0))
+_LOG_Q_BELOW_5K = float(np.log10(GATES["max_q_below_5k"]))
+_LOG_Q_ABOVE_4K = float(np.log10(LIMITS["q_max_above_4k"]))
+_LOG_Q_ABOVE_5K = float(np.log10(LIMITS["q_max_above_5k"]))
+_LOG_LS_F_MAX = float(np.log10(LIMITS["lowshelf_f_max"]))
+_LOG_HS_F_MIN = float(np.log10(LIMITS["highshelf_f_min"]))
+_LOG_35 = float(np.log10(35.0))
+_LOG_SHELF_Q_MIN = float(np.log10(LIMITS["shelf_q_min"]))
+_LOG_SHELF_Q_MAX = float(np.log10(LIMITS["shelf_q_max"]))
+_GAIN_MIN = float(LIMITS["gain_min"])
+_GAIN_MAX = float(LIMITS["gain_max"])
+_GAIN_MAX_SUB = float(LIMITS["gain_max_sub"])
+_GAIN_MAX_5K = float(LIMITS["gain_max_above_5k"])
+_LS_IDX = KINDS.index("lowshelf")
+_HS_IDX = KINDS.index("highshelf")
+_KINDS_ARR = np.asarray(KINDS, dtype=object)
+
+
 def clamp_params(p):
     """Apply LIMITS to a (n,4) parameter array [kind_id, logf, gain, logq]."""
     p = np.array(p, float, copy=True)
-    p[:, 1] = np.clip(p[:, 1], np.log10(LIMITS["f_min"]), np.log10(min(LIMITS["f_max"], LIMITS["f_fit_max"])))
-    p[:, 2] = np.clip(p[:, 2], LIMITS["gain_min"], LIMITS["gain_max"])
-    p[:, 3] = np.clip(p[:, 3], np.log10(LIMITS["q_min"]), np.log10(LIMITS["q_max"]))
-    fc = 10.0 ** p[:, 1]
-    p[fc <= 5000.0, 3] = np.minimum(p[fc <= 5000.0, 3], np.log10(GATES["max_q_below_5k"]))
-    p[fc > 4000.0, 3] = np.minimum(p[fc > 4000.0, 3], np.log10(LIMITS["q_max_above_4k"]))
-    p[fc > 5000.0, 3] = np.minimum(p[fc > 5000.0, 3], np.log10(LIMITS["q_max_above_5k"]))
-    p[fc > 5000.0, 2] = np.minimum(p[fc > 5000.0, 2], LIMITS["gain_max_above_5k"])
-    ls = p[:, 0].round() == KINDS.index("lowshelf")
-    hs = p[:, 0].round() == KINDS.index("highshelf")
-    p[ls, 1] = np.minimum(p[ls, 1], np.log10(LIMITS["lowshelf_f_max"]))
-    p[hs, 1] = np.maximum(p[hs, 1], np.log10(LIMITS["highshelf_f_min"]))
-    # Shelves are constrained at the source.  A Q-form shelf at Q < 0.6 is within a
-    # hair of a straight step across the audible band, i.e. a level change, and it
-    # also made the optimiser wander into a shape that the gate then rejects.  Keeping
-    # the optimiser inside the legal set is cheaper than policing its output.
+    logf = np.clip(p[:, 1], _LOG_F_MIN, _LOG_F_MAX)
+    gain = np.clip(p[:, 2], _GAIN_MIN, _GAIN_MAX)
+    logq = np.clip(p[:, 3], _LOG_Q_MIN, _LOG_Q_MAX)
+    lt35 = logf < _LOG_35
+    gt4k = logf > _LOG_4000
+    gt5k = logf > _LOG_5000
+    logq = np.where(gt5k, np.minimum(logq, _LOG_Q_ABOVE_5K),
+           np.where(gt4k, np.minimum(logq, _LOG_Q_ABOVE_4K),
+                    np.minimum(logq, _LOG_Q_BELOW_5K)))
+    k = np.rint(p[:, 0])
+    ls = k == _LS_IDX
+    hs = k == _HS_IDX
+    if ls.any():
+        logf = np.where(ls, np.minimum(logf, _LOG_LS_F_MAX), logf)
+    if hs.any():
+        logf = np.where(hs, np.maximum(logf, _LOG_HS_F_MIN), logf)
+    treble_boost = gt5k | hs
+    if treble_boost.any():
+        gain = np.where(treble_boost, np.minimum(gain, _GAIN_MAX_5K), gain)
+    if lt35.any():
+        gain = np.where(lt35 & ~treble_boost, np.minimum(gain, _GAIN_MAX_SUB), gain)
     shelf = ls | hs
-    p[shelf, 3] = np.maximum(p[shelf, 3], np.log10(LIMITS["shelf_q_min"]))
+    if shelf.any():
+        logq = np.where(shelf, np.clip(logq, _LOG_SHELF_Q_MIN, _LOG_SHELF_Q_MAX), logq)
+    p[:, 1] = logf
+    p[:, 2] = gain
+    p[:, 3] = logq
     return p
 
 
@@ -197,25 +231,26 @@ def greedy(target, n_filters, weights, grid=GRID):
     return picks
 
 
-def _jacobian(p, free, grid, fs=apo.FS_DEFAULT):
-    """One filter perturbation per column, all filters in a single vectorised call.
-
-    Perturbing filter i changes only filter i's response, so the column is that
-    filter's own difference -- not the cascade's.  Building every column from one
-    (2m, grid) magnitude call instead of 2m single-filter calls is the same
-    arithmetic on the same coefficients at a third of the cost, and the Jacobian is
-    where the optimiser spends its time.
-    """
+def _jacobian(p, free, grid, fs=apo.FS_DEFAULT, _idx=None, _kinds_both=None):
+    """One filter perturbation per column, all filters in a single vectorised call."""
     m = len(free)
-    idx_i = np.array([k // 4 for k in free], dtype=int)
-    idx_c = np.array([k % 4 for k in free], dtype=int)
+    if _idx is None:
+        idx_i = np.array([k // 4 for k in free], dtype=int)
+        idx_c = np.array([k % 4 for k in free], dtype=int)
+        ar_m = np.arange(m)
+    else:
+        idx_i, idx_c, ar_m = _idx
     rows = p[idx_i]
-    h = np.where(rows[np.arange(m), idx_c] != 0.0, 1e-4, 1e-5)
+    h = np.where(rows[ar_m, idx_c] != 0.0, 1e-4, 1e-5)
     plus = rows.copy()
-    plus[np.arange(m), idx_c] += h
+    plus[ar_m, idx_c] += h
     plus = clamp_params(plus)
     both = np.vstack([rows, plus])
-    kinds = [KINDS[int(np.clip(round(r[0]), 0, len(KINDS) - 1))] for r in both]
+    if _kinds_both is None:
+        kidx = np.clip(np.rint(both[:, 0]).astype(int), 0, len(KINDS) - 1)
+        kinds = _KINDS_ARR[kidx]
+    else:
+        kinds = _kinds_both
     resp = apo.responses_db(kinds, 10.0 ** both[:, 1], both[:, 2], 10.0 ** both[:, 3], grid, fs)
     return ((resp[m:] - resp[:m]) / h[:, None]).T
 
@@ -223,47 +258,68 @@ def _jacobian(p, free, grid, fs=apo.FS_DEFAULT):
 def refine(filters, target, weights, grid=GRID, iters=140, tol=1e-10):
     """Joint Levenberg-Marquardt on frequency/gain/Q of every filter.
 
-    The Jacobian is assembled one filter at a time: perturbing filter i changes only
-    filter i's response, so the residual difference for that column is the *filter's
-    own* change, not the chain's.  Finite-differencing the whole chain instead costs
-    one cascade evaluation per parameter, which is where whole seconds per fit went.
-
-    Two stops keep the tail cheap: a converged step (the original exit), and a run of
-    non-improving steps -- past that the optimiser is re-deriving the same point in
-    smaller and smaller steps, and the last forty iterations buy nothing.
+    Caches filter kinds, index maps, current residual, and (A_base, rhs) across
+    rejected LM damping steps so rejected trials only re-solve the small (m, m)
+    linear system instead of recomputing the Jacobian and biquad responses.
     """
     if not filters:
         return []
     p = clamp_params(filters_to_params(filters))
     free = [k for k in range(p.size) if k % 4 != 0]
+    m = len(free)
+    free_arr = np.asarray(free, dtype=int)
+    idx_i = free_arr // 4
+    idx_c = free_arr % 4
+    ar_m = np.arange(m)
+    jac_idx = (idx_i, idx_c, ar_m)
+
+    kinds_p = _KINDS_ARR[np.clip(np.rint(p[:, 0]).astype(int), 0, len(KINDS) - 1)]
+    kinds_both = np.concatenate([kinds_p[idx_i], kinds_p[idx_i]])
+
+    def _chain_p(arr):
+        return apo.responses_db(kinds_p, 10.0 ** arr[:, 1], arr[:, 2], 10.0 ** arr[:, 3], grid).sum(axis=0)
+
     lam = 1e-2
     best = p.copy()
-    best_e = float(np.sum(weights * (chain(params_to_filters(p), grid) - target) ** 2))
+    resid = _chain_p(p) - target
+    best_e = float(np.sum(weights * resid * resid))
     stall = 0
+    need_jac = True
+    A_base = None
+    diag_A = None
+    rhs = None
+    w_col = weights[:, None]
+
     for _ in range(iters):
-        resid = chain(params_to_filters(p), grid) - target
-        J = _jacobian(p, free, grid)
-        if not np.all(np.isfinite(J)):
-            break
-        jw = J * weights[:, None]
-        A = jw.T @ jw
-        A = A + lam * np.diag(np.diag(A) + 1e-9)
+        if need_jac:
+            J = _jacobian(p, free, grid, _idx=jac_idx, _kinds_both=kinds_both)
+            if not np.all(np.isfinite(J)):
+                break
+            jw = J * w_col
+            A_base = jw.T @ jw
+            diag_A = np.diag(A_base) + 1e-9
+            rhs = -jw.T @ (resid * weights)
+            need_jac = False
+        A = A_base.copy()
+        A[ar_m, ar_m] += lam * diag_A
         try:
-            dx = np.linalg.solve(A, -jw.T @ (resid * weights))
+            dx = np.linalg.solve(A, rhs)
         except np.linalg.LinAlgError:
             break
         nrm = float(np.max(np.abs(dx))) if dx.size else 0.0
         if nrm > 1.0:
             dx = dx * (1.0 / nrm)
-        cand = p.copy().ravel()
-        for j, k in enumerate(free):
-            cand[k] += dx[j]
-        cand = clamp_params(cand.reshape(p.shape))
-        err = float(np.sum(weights * (chain(params_to_filters(cand), grid) - target) ** 2))
+        cand_flat = p.ravel().copy()
+        cand_flat[free_arr] += dx
+        cand = clamp_params(cand_flat.reshape(p.shape))
+        cand_resid = _chain_p(cand) - target
+        err = float(np.sum(weights * cand_resid * cand_resid))
         if err < best_e - tol * max(1.0, abs(best_e)):
             p, best_e, lam = cand, err, max(lam / 2.5, 1e-7)
             best = cand.copy()
+            resid = cand_resid
             stall = 0
+            need_jac = True
             if nrm < 1e-6:
                 break            # converged: further iterations only re-derive the same point
         else:
@@ -333,7 +389,7 @@ def _screen_drops(filters, target, weights, grid=GRID, mask=None):
     return out
 
 
-def _structural_offender(filters, order):
+def _structural_offender(filters, order, grid=GRID):
     """Index of a filter a hard cap says must go, or None.
 
     These are caps, not preferences: more than `max_filters_above_5k` filters above
@@ -351,6 +407,14 @@ def _structural_offender(filters, order):
     treble = [i for i, f in enumerate(work) if f["f"] > 5000.0]
     if len(treble) > LIMITS["max_filters_above_5k"]:
         return min(treble, key=lambda i: by_i.get(i, float("inf")))
+    treble_pos = [i for i, f in enumerate(work)
+                  if f["kind"] != "highpass" and f["gain"] > 0 and (f["f"] > 5000.0 or f["kind"] == "highshelf")]
+    if len(treble_pos) > 1:
+        tg = grid[(grid >= 5000.0) & (grid <= 16000.0)]
+        t_peak = float(np.max(chain([work[i] for i in treble_pos], tg)))
+        if t_peak > GATES["max_boost_treble_sum"]:
+            # Drop the positive treble filter that overlaps most with others / costs least
+            return min(treble_pos, key=lambda i: by_i.get(i, float("inf")))
     for kind in ("lowshelf", "highshelf"):
         idxs = [i for i, f in enumerate(work) if f["kind"] == kind]
         if len(idxs) > LIMITS["max_shelves"]:
@@ -407,10 +471,23 @@ def prune(filters, target, weights, grid=GRID, tol=PRUNE_TOL, iters=COMPARE_ITER
     cur_rms = _wrms(cur, target, weights, grid, mask)
     while len(cur) > 3:
         order = _screen_drops(cur, target, weights, grid, mask)
-        forced = _structural_offender(cur, order)
+        forced = _structural_offender(cur, order, grid)
         tried = []
         if forced is not None:
             tried.append(forced)
+        # Prioritize testing closely-spaced opposing peak pairs (< 0.12 octaves apart)
+        for a_i in range(len(cur)):
+            fa = cur[a_i]
+            if fa["kind"] != "peak":
+                continue
+            for b_i in range(a_i + 1, len(cur)):
+                fb = cur[b_i]
+                if fb["kind"] != "peak":
+                    continue
+                if fa["gain"] * fb["gain"] < 0 and abs(np.log2(fa["f"] / fb["f"])) < 0.12:
+                    weaker = a_i if abs(fa["gain"]) < abs(fb["gain"]) else b_i
+                    if weaker not in tried:
+                        tried.append(weaker)
         for _loss, i in order:
             if i in tried:
                 continue
@@ -473,8 +550,10 @@ def quantise(filters, merge_octaves=0.06, target=None, weights=None, grid=GRID):
             "q": round(float(np.clip(f["q"], LIMITS["q_min"], LIMITS["q_max"])), 2),
         })
 
+    ordered = sorted(out, key=lambda x: -abs(x["gain"]))
     merged = []
-    for f in sorted(out, key=lambda x: -abs(x["gain"])):
+    for idx, f in enumerate(ordered):
+        rest = ordered[idx + 1:]
         for m in merged:
             if m["kind"] != f["kind"] or abs(np.log2(f["f"] / m["f"])) >= merge_octaves:
                 continue
@@ -483,9 +562,9 @@ def quantise(filters, merge_octaves=0.06, target=None, weights=None, grid=GRID):
                 continue
             before_gain, before_q = m["gain"], m["q"]
             m["gain"] = summed
-            m["q"] = min(m["q"], f["q"]) * 0.85
+            m["q"] = max(LIMITS["q_min"], min(m["q"], f["q"]) * 0.85)
             if target is not None:
-                trial = [dict(x) for x in merged] + [dict(f)]
+                trial = [dict(x) for x in merged] + [dict(x) for x in rest]
                 if err_of(trial) > baseline + 0.02:
                     m["gain"], m["q"] = before_gain, before_q
                     continue
@@ -502,6 +581,12 @@ def quantise(filters, merge_octaves=0.06, target=None, weights=None, grid=GRID):
         if m["f"] > 5000.0:
             q = min(q, LIMITS["q_max_above_5k"])
             g = min(g, LIMITS["gain_max_above_5k"])
+        if m["kind"] == "highshelf":
+            g = min(g, LIMITS["gain_max_above_5k"])
+        if m["f"] < 35.0 and m["kind"] != "highshelf":
+            g = min(g, LIMITS["gain_max_sub"])
+        if m["kind"] in ("lowshelf", "highshelf"):
+            q = float(np.clip(q, LIMITS["shelf_q_min"], LIMITS["shelf_q_max"]))
         if abs(g) < LIMITS["min_effect"]:
             continue
         fixed.append({"kind": m["kind"], "f": m["f"], "gain": g, "q": round(q, 2)})

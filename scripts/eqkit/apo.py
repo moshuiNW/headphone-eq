@@ -22,7 +22,7 @@ import numpy as np
 FS_DEFAULT = 48000.0
 
 # Equalizer APO filter tokens we emit or read back.
-KIND_TO_TOKEN = {"peak": "PK", "lowshelf": "LS", "highshelf": "HS", "highpass": "HP"}
+KIND_TO_TOKEN = {"peak": "PK", "lowshelf": "LSC", "highshelf": "HSC", "highpass": "HPQ"}
 TOKEN_TO_KIND = {"PK": "peak", "PEQ": "peak", "LS": "lowshelf", "LSC": "lowshelf",
                  "HS": "highshelf", "HSC": "highshelf", "HP": "highpass", "HPQ": "highpass"}
 
@@ -79,20 +79,21 @@ def response_db(kind, fc, gain_db, q, grid, fs=FS_DEFAULT):
     return 20.0 * np.log10(np.maximum(np.abs(num / den), 1e-14))
 
 
-_Z_CACHE = {}
+_PHI_CACHE = {}
 
 
-def _z_powers(grid, fs):
-    """z^-1 and z^-2 for a grid, cached: they depend only on (fs, grid)."""
+def _phi_powers(grid, fs):
+    """Cached real-valued phi = sin^2(w/2) and phi^2 for fast exact biquad magnitude."""
     key = (fs, len(grid), float(grid[0]) if len(grid) else 0.0, float(grid[-1]) if len(grid) else 0.0)
-    hit = _Z_CACHE.get(key)
+    hit = _PHI_CACHE.get(key)
     if hit is not None:
         return hit
-    z = np.exp(-1j * 2.0 * np.pi * np.asarray(grid, float) / fs)
-    val = (z[None, :], (z * z)[None, :])
-    if len(_Z_CACHE) > 64:
-        _Z_CACHE.clear()
-    _Z_CACHE[key] = val
+    s = np.sin(np.pi * np.asarray(grid, float) / fs)
+    phi = s * s
+    val = (phi[None, :], (phi * phi)[None, :])
+    if len(_PHI_CACHE) > 64:
+        _PHI_CACHE.clear()
+    _PHI_CACHE[key] = val
     return val
 
 
@@ -166,10 +167,18 @@ def responses_db(kinds, fcs, gains, qs, grid, fs=FS_DEFAULT):
         a1 = np.where(unity, 0.0, a1)
         a2 = np.where(unity, 0.0, a2)
 
-    z1, z2 = _z_powers(grid, fs)
-    num = b0[:, None] + b1[:, None] * z1 + b2[:, None] * z2
-    den = a0[:, None] + a1[:, None] * z1 + a2[:, None] * z2
-    return 20.0 * np.log10(np.maximum(np.abs(num / den), 1e-14))
+    phi, phi2 = _phi_powers(grid, fs)
+    # |b0 + b1*z^-1 + b2*z^-2|^2 = (b0+b1+b2)^2 - 4*(b0*b1 + 4*b0*b2 + b1*b2)*phi + 16*b0*b2*phi^2
+    bn0 = (b0 + b1 + b2) ** 2
+    bn1 = -4.0 * (b0 * b1 + 4.0 * b0 * b2 + b1 * b2)
+    bn2 = 16.0 * (b0 * b2)
+    num2 = bn0[:, None] + bn1[:, None] * phi + bn2[:, None] * phi2
+
+    an0 = (a0 + a1 + a2) ** 2
+    an1 = -4.0 * (a0 * a1 + 4.0 * a0 * a2 + a1 * a2)
+    an2 = 16.0 * (a0 * a2)
+    den2 = an0[:, None] + an1[:, None] * phi + an2[:, None] * phi2
+    return 10.0 * np.log10(np.maximum(num2 / np.maximum(den2, 1e-300), 1e-28))
 
 
 def chain_db(filters, grid, fs=FS_DEFAULT):
@@ -205,7 +214,7 @@ def parse_config(path, _depth=0):
     the user hears.
     """
     import os
-    out = {"preamp": [], "filters": [], "graphiceq": [], "includes": []}
+    out = {"preamp": [], "filters": [], "graphiceq": [], "includes": [], "warnings": []}
     if _depth > 4:
         return out
     with open(path, encoding="utf-8", errors="replace") as fh:
@@ -220,7 +229,7 @@ def parse_config(path, _depth=0):
                 out["includes"].append(sub)
                 if os.path.exists(sub_path):
                     child = parse_config(sub_path, _depth + 1)
-                    for key in ("preamp", "filters", "graphiceq", "includes"):
+                    for key in ("preamp", "filters", "graphiceq", "includes", "warnings"):
                         out[key].extend(child[key]) if key != "includes" else out["includes"].extend(child["includes"])
                 continue
             if low.startswith("preamp:"):
@@ -246,6 +255,11 @@ def parse_config(path, _depth=0):
                 return float(tokens[i + 1])
             fc = num("Fc")
             q = num("Q", 0.7071)
+            if typ in ("LS", "HS") and "Q" in tokens:
+                out["warnings"].append(
+                    "%s Fc %.0f Hz specifies Q: Equalizer APO treats %s as corner frequency; use %sC for center-frequency Q shelves"
+                    % (typ, fc, typ, typ)
+                )
             if kind == "highpass":
                 out["filters"].append({"kind": "highpass", "f": fc, "gain": 0.0, "q": q})
             else:
@@ -256,7 +270,7 @@ def parse_config(path, _depth=0):
 def format_filter(flt):
     token = KIND_TO_TOKEN[flt["kind"]]
     if flt["kind"] == "highpass":
-        return "Filter: ON HP Fc %.0f Hz Q %.2f" % (flt["f"], flt["q"])
+        return "Filter: ON %s Fc %.0f Hz Q %.2f" % (token, flt["f"], flt["q"])
     gain = flt["gain"]
     # APO accepts a leading '+', and keeping it makes the intent readable.
     return "Filter: ON %s Fc %.0f Hz Gain %+.1f dB Q %.2f" % (token, flt["f"], gain, flt["q"])
