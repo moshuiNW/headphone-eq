@@ -590,6 +590,20 @@ def quantise(filters, merge_octaves=0.06, target=None, weights=None, grid=GRID):
         if abs(g) < LIMITS["min_effect"]:
             continue
         fixed.append({"kind": m["kind"], "f": m["f"], "gain": g, "q": round(q, 2)})
+
+    # Enforce cumulative positive treble boost cap (f > 5 kHz or highshelf)
+    tg = grid[(grid >= 5000.0) & (grid <= 16000.0)]
+    while True:
+        t_pos = [i for i, f in enumerate(fixed)
+                 if f["kind"] != "highpass" and f["gain"] > 0 and (f["f"] > 5000.0 or f["kind"] == "highshelf")]
+        if len(t_pos) <= 1 or not len(tg):
+            break
+        t_peak = float(np.max(chain([fixed[i] for i in t_pos], tg)))
+        if t_peak <= GATES["max_boost_treble_sum"] + 1e-9:
+            break
+        # Drop the smallest-gain positive treble filter so quantise never emits stacked >3.5 dB treble boosts
+        drop_i = min(t_pos, key=lambda i: fixed[i]["gain"])
+        fixed.pop(drop_i)
     return fixed
 
 
